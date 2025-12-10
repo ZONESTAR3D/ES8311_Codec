@@ -16,9 +16,7 @@
   ],
   "license": "GPL-3.0-or-later",
   "homepage": "https://github.com/ZONESTAR3D/ES8311_Codec",
-  "dependencies": {
-    "arduino-libraries/Wire": "*"
-  },
+  "dependencies": {},
   "examples": [
     {
       "name": "BasicPlayback",
