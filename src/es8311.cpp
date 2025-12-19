@@ -105,16 +105,16 @@ static const ES8311CoeffDiv coeff_div[] = {
 };
 
 ES8311::ES8311(TwoWire *wire) 
-    : _wire(wire), _mclk_hz(ES8311_DEFAULT_SAMPLE_RATE * 256), _address(ES8311_ADDR) {
+    : _wire(wire), _mclk_hz(0), _address(ES8311_ADDR) {
 }
 
 ES8311::~ES8311() {
-    if (_wire != nullptr) {
+    if (_wire != nullptr && _is_initialized) {
         _wire->end();
     }
 }
 
-bool ES8311::begin(int32_t sda, int32_t scl, uint32_t frequency) {
+bool ES8311::begin(int32_t sda, int32_t scl, uint32_t frequency){
     if (sda < 0 || scl < 0) {
         log_e("Invalid SDA/SCL pins: sda=%d, scl=%d", sda, scl);
         return false;
@@ -125,59 +125,93 @@ bool ES8311::begin(int32_t sda, int32_t scl, uint32_t frequency) {
     
     // Check if device is connected
     if (!isConnected()) {
-        log_e("ES8311 not found at address 0x%02X", _address);
-        _wire->end();
+        log_e("ES8311 not found at address 0x%02X", _address);       
         return false;
     }
-    
-    // Reset sequence
+
     bool ok = true;
+    
+    // 1. Reset sequence    
     ok &= writeRegister(0x00, 0x1F);  // Reset
     delay(20);
     ok &= writeRegister(0x00, 0x00);  // Release reset
     ok &= writeRegister(0x00, 0x80);  // Power on
+    delay(10);
     
-    // Clock configuration
-    ok &= writeRegister(0x01, 0x3F);  // Enable all clocks
+    // 2. Basic clock configuration
+    ok &= writeRegister(0x01, 0xBF);  // Enable all clocks
     
-    // BCLK configuration
-    uint8_t reg06 = readRegister(0x06);
-    reg06 &= ~BIT(5);  // SCLK (BCLK) pin not inverted
-    ok &= writeRegister(0x06, reg06);
-    
-    // Default audio settings
+    // 3. Set sample rate FIRST (这会配置时钟相关寄存器)
     ok &= setSampleRate(ES8311_DEFAULT_SAMPLE_RATE);
+    
+    // 4. Set bits per sample
     ok &= setBitsPerSample(ES8311_DEFAULT_BITS_PER_SAMPLE);
     
-    // Analog circuitry
-    ok &= writeRegister(0x0D, 0x01);  // Power up analog
-    ok &= writeRegister(0x0E, 0x02);  // Enable analog PGA, ADC modulator
+    // 5. Power management - step by step
+    ok &= writeRegister(0x0B, 0x00);  // VMID bias
+    ok &= writeRegister(0x0C, 0x10);  // VREF reference
+    ok &= writeRegister(0x0D, 0x01);  // Start analog circuit
+    delay(10);
+    ok &= writeRegister(0x0D, 0x03);  // Start ADC/DAC
+    delay(10);
+    ok &= writeRegister(0x0D, 0x07);  // Start all power
+    delay(10);
     
-    // DAC configuration
-    ok &= writeRegister(0x12, 0x00);  // Power-up DAC
-    ok &= writeRegister(0x13, 0x10);  // Enable output to HP drive
-    
-    // Equalizer settings
-    ok &= writeRegister(0x1C, 0x6A);  // ADC Equalizer bypass
+    // 6. DAC configuration (default for playback)
+    ok &= writeRegister(0x12, 0x04);  // DAC on
+    ok &= writeRegister(0x13, 0x30);  // Output: Line Out
     ok &= writeRegister(0x37, 0x08);  // Bypass DAC equalizer
+    ok &= writeRegister(0x31, 0x00);  // Unmute
+    ok &= writeRegister(0x32, 0xD8);  // Default volume ~85%
+    ok &= writeRegister(0x0E, 0x02);  // Enable analog PGA, ADC modulator
+    ok &= writeRegister(0x1C, 0x6A);  // ADC Equalizer bypass
     
-    if (!ok) {
-        log_e("ES8311 configuration failed");
-        return false;
+    // 7. ADC configuration (初始时禁用)
+    ok &= writeRegister(0x14, 0x00);  // Disable inputs
+    ok &= writeRegister(0x15, 0x00);  // ADC off
+    ok &= writeRegister(0x16, 0x04);  // MIC gain (默认)
+    ok &= writeRegister(0x17, 0xC8);  // ADC volume
+    
+    if (ok) {
+        _is_initialized = true;
+        log_i("ES8311 initialized successfully");
+        
+        // 验证配置
+        log_i("Verifying configuration...");
+        uint8_t reg09 = readRegister(0x09);
+        uint8_t reg0A = readRegister(0x0A);
+        uint8_t reg12 = readRegister(0x12);
+        uint8_t reg13 = readRegister(0x13);
+        
+        log_i("Reg 0x09 (SDIN): 0x%02X (expected: 0x30)", reg09);
+        log_i("Reg 0x0A (SDOUT): 0x%02X (expected: 0x30)", reg0A);
+        log_i("Reg 0x12 (DAC): 0x%02X (expected: 0x04)", reg12);
+        log_i("Reg 0x13 (Output): 0x%02X (expected: 0x30)", reg13);
+        
+        if (reg09 != 0x30 || reg0A != 0x30) {
+            log_e("Format registers incorrect!");
+            return false;
+        }
+        
+        if (reg12 != 0x04 || reg13 != 0x30) {
+            log_e("Output registers incorrect!");
+            return false;
+        }
+    } else {
+        log_e("ES8311 initialization failed");
     }
     
-    log_i("ES8311 initialized successfully");
-    return true;
+    return ok;
 }
 
 bool ES8311::begin() {
     // Use default I2C pins (ESP32: 21, 22)
-    #ifdef ESP32
+#ifdef ESP32
     return begin(21, 22);
-    #else
+#else
     log_e("begin() without pins not supported on this platform");
     return false;
-    #endif
+#endif
 }
 
 bool ES8311::setVolume(uint8_t volume) {
@@ -187,9 +221,10 @@ bool ES8311::setVolume(uint8_t volume) {
     
     uint8_t reg32;
     if (volume == 0) {
-        reg32 = 0;
+        reg32 = 0;  // Mute
     } else {
-        reg32 = ((volume * 256) / 100) - 1;
+        // Convert 0-100 to 0-255 range (ES8311 volume is 0-255)
+        reg32 = map(volume, 0, 100, 1, 255);
     }
     
     bool result = writeRegister(0x32, reg32);
@@ -201,16 +236,13 @@ bool ES8311::setVolume(uint8_t volume) {
 
 uint8_t ES8311::getVolume() {
     uint8_t reg32 = readRegister(0x32);
-    uint8_t volume;
     
     if (reg32 == 0) {
-        volume = 0;
+        return 0;
     } else {
-        volume = ((reg32 * 100) / 256) + 1;
-        if (volume > 100) volume = 100;
+        // Convert 1-255 to 1-100
+        return map(reg32, 1, 255, 1, 100);
     }
-    
-    return volume;
 }
 
 bool ES8311::setSampleRate(uint32_t sample_rate) {
@@ -219,63 +251,122 @@ bool ES8311::setSampleRate(uint32_t sample_rate) {
         return false;
     }
     
-    _mclk_hz = sample_rate * 256;
-    if (sample_rate > 64000) {
-        _mclk_hz /= 2;
-    }
-    
-    int coeff_idx = getCoeffIndex(_mclk_hz, sample_rate);
-    if (coeff_idx < 0) {
-        log_e("No coefficient found for sample rate %lu with MCLK %lu", sample_rate, _mclk_hz);
-        return false;
-    }
-    
-    const ES8311CoeffDiv *coeff = &coeff_div[coeff_idx];
     bool ok = true;
     
-    // Configure clock dividers
-    uint8_t reg02 = readRegister(0x02);
-    reg02 |= (coeff->pre_div - 1) << 5;
-    reg02 |= coeff->pre_multi << 3;
-    ok &= writeRegister(0x02, reg02);
-    
-    const uint8_t reg03 = (coeff->fs_mode << 6) | coeff->adc_osr;
-    ok &= writeRegister(0x03, reg03);
-    
-    ok &= writeRegister(0x04, coeff->dac_osr);
-    
-    const uint8_t reg05 = ((coeff->adc_div - 1) << 4) | (coeff->dac_div - 1);
-    ok &= writeRegister(0x05, reg05);
-    
-    uint8_t reg06 = readRegister(0x06);
-    reg06 &= 0xE0;
-    reg06 |= (coeff->bclk_div < 19) ? (coeff->bclk_div - 1) : coeff->bclk_div;
-    ok &= writeRegister(0x06, reg06);
-    
-    uint8_t reg07 = readRegister(0x07);
-    reg07 &= 0xC0;
-    reg07 |= coeff->lrck_h;
-    ok &= writeRegister(0x07, reg07);
-    
-    ok &= writeRegister(0x08, coeff->lrck_l);
-    
-    if (ok) {
-        log_d("Sample rate set to %lu Hz", sample_rate);
+    // 使用你的工作配置的确切值
+    if (sample_rate == 44100) {
+        // 你的工作配置的确切值
+        ok &= writeRegister(0x02, 0x18);  // pre_div=1, pre_multi=0 (关键！)
+        ok &= writeRegister(0x03, 0x10);  // ADC OSR=16
+        ok &= writeRegister(0x04, 0x10);  // DAC OSR=16
+        ok &= writeRegister(0x05, 0x00);  // ADC_div=1, DAC_div=1
+        ok &= writeRegister(0x06, 0x04);  // BCLK分频
+        ok &= writeRegister(0x07, 0x00);  // LRCK高字节
+        ok &= writeRegister(0x08, 31);    // LRCK低字节 = 32分频
+        
+        _mclk_hz = 11289600;  // 44.1kHz * 256
+        
+        log_d("ES8311 sample rate set to 44.1kHz (reg02=0x18)");
+        
+    } else if (sample_rate == 16000) {
+        // 16kHz录音配置
+        ok &= writeRegister(0x02, 0x03);  // 16kHz配置
+        ok &= writeRegister(0x03, 0x10);
+        ok &= writeRegister(0x04, 0x10);
+        ok &= writeRegister(0x05, 0x00);
+        ok &= writeRegister(0x06, 0x04);
+        ok &= writeRegister(0x07, 0x00);
+        ok &= writeRegister(0x08, 0xFF);
+        
+        _mclk_hz = 4096000;  // 16kHz * 256
+        
+        log_d("ES8311 sample rate set to 16kHz");
+        
+    } else if (sample_rate == 48000) {
+        // 48kHz配置
+        ok &= writeRegister(0x02, 0x00);  // 48kHz配置
+        ok &= writeRegister(0x03, 0x10);
+        ok &= writeRegister(0x04, 0x10);
+        ok &= writeRegister(0x05, 0x00);
+        ok &= writeRegister(0x06, 0x04);
+        ok &= writeRegister(0x07, 0x00);
+        ok &= writeRegister(0x08, 35);    // 48kHz LRCK
+        
+        _mclk_hz = 12288000;  // 48kHz * 256
+        
+        log_d("ES8311 sample rate set to 48kHz");
+        
+    } else {
+        // 其他采样率使用查找表
+        _mclk_hz = sample_rate * 256;
+        
+        if (sample_rate > 48000) {
+            _mclk_hz = sample_rate * 128;
+        }
+        
+        int coeff_idx = getCoeffIndex(_mclk_hz, sample_rate);
+        if (coeff_idx < 0) {
+            log_e("No coefficient found for sample rate %lu", sample_rate);
+            return false;
+        }
+        
+        const ES8311CoeffDiv *coeff = &coeff_div[coeff_idx];
+        
+        uint8_t reg02 = (coeff->pre_div - 1) << 5;
+        reg02 |= coeff->pre_multi << 3;
+        ok &= writeRegister(0x02, reg02);
+        
+        uint8_t reg03 = (coeff->fs_mode << 6) | coeff->adc_osr;
+        ok &= writeRegister(0x03, reg03);
+        
+        ok &= writeRegister(0x04, coeff->dac_osr);
+        
+        uint8_t reg05 = ((coeff->adc_div - 1) << 4) | (coeff->dac_div - 1);
+        ok &= writeRegister(0x05, reg05);
+        
+        uint8_t reg06 = readRegister(0x06);
+        reg06 &= 0xE0;
+        reg06 |= (coeff->bclk_div < 19) ? (coeff->bclk_div - 1) : coeff->bclk_div;
+        ok &= writeRegister(0x06, reg06);
+        
+        uint8_t reg07 = readRegister(0x07);
+        reg07 &= 0xC0;
+        reg07 |= coeff->lrck_h;
+        ok &= writeRegister(0x07, reg07);
+        
+        ok &= writeRegister(0x08, coeff->lrck_l);
+        
+        log_d("ES8311 sample rate set to %lu Hz using coeff table", sample_rate);
     }
     
     return ok;
 }
 
 bool ES8311::setBitsPerSample(uint8_t bps) {
-    uint8_t reg09 = readRegister(0x09);
-    uint8_t reg0A = readRegister(0x0A);
-    
+    uint8_t reg09 = 0x00;
+    uint8_t reg0A = 0x00;
+
     switch (bps) {
-        case 16: reg09 |= (3 << 2); reg0A |= (3 << 2); break;
-        case 18: reg09 |= (2 << 2); reg0A |= (2 << 2); break;
-        case 20: reg09 |= (1 << 2); reg0A |= (1 << 2); break;
-        case 24: reg09 |= (0 << 2); reg0A |= (0 << 2); break;
-        case 32: reg09 |= (4 << 2); reg0A |= (4 << 2); break;
+        case 16:
+            reg09 = 0x30;  // 0b00110000 = 16-bit I2S
+            reg0A = 0x30;
+            break;
+        case 18:
+            reg09 = 0x28;  // 0b00101000 = 18-bit I2S
+            reg0A = 0x28;
+            break;
+        case 20:
+            reg09 = 0x24;  // 0b00100100 = 20-bit I2S
+            reg0A = 0x24;
+            break;
+        case 24:
+            reg09 = 0x20;  // 0b00100000 = 24-bit I2S
+            reg0A = 0x20;
+            break;
+        case 32:
+            reg09 = 0x34;  // 0b00110100 = 32-bit I2S
+            reg0A = 0x34;
+            break;
         default:
             log_e("Invalid bits per sample: %d", bps);
             return false;
@@ -285,26 +376,31 @@ bool ES8311::setBitsPerSample(uint8_t bps) {
     ok &= writeRegister(0x0A, reg0A);
     
     if (ok) {
-        log_d("Bits per sample set to %d", bps);
+        log_d("Bits per sample set to %d (reg09=0x%02X, reg0A=0x%02X)", bps, reg09, reg0A);
     }
     
     return ok;
 }
 
-bool ES8311::enableMicrophone(bool enable) {
-    uint8_t reg14 = 0x1A;  // Default: enable analog MIC and max PGA gain
-    
-    if (enable) {
-        reg14 |= BIT(6);
-        log_d("Microphone enabled");
-    } else {
-        reg14 &= ~BIT(6);
-        log_d("Microphone disabled");
-    }
-    
-    bool ok = writeRegister(0x17, 0xC8);  // ADC_VOLUME
-    ok &= writeRegister(0x14, reg14);
-    
+bool ES8311::enableMicrophone() {
+    uint8_t reg14 = readRegister(0x14);
+    // Enable microphone with default PGA gain
+    reg14 = 0x1A;  // Enable analog MIC, PGA gain
+    log_d("Microphone enabled");    
+    // Enable ADC
+    writeRegister(0x15, 0x40);    
+    bool ok = writeRegister(0x14, reg14);    
+    return ok;
+}
+
+bool ES8311::disableMicrophone() {
+    uint8_t reg14 = readRegister(0x14);    
+    // Disable microphone inputs
+    reg14 = 0x00;  // Disable all inputs
+    log_d("Microphone disabled");    
+    // Disable ADC
+    writeRegister(0x15, 0x00);    
+    bool ok = writeRegister(0x14, reg14);    
     return ok;
 }
 
@@ -314,8 +410,8 @@ bool ES8311::setMicrophoneGain(uint8_t gain) {
     }
     
     uint8_t reg16 = readRegister(0x16);
-    reg16 &= 0xF8;
-    reg16 |= gain;
+    reg16 &= 0xF8;  // Clear lower 3 bits
+    reg16 |= gain;  // Set gain
     
     bool ok = writeRegister(0x16, reg16);
     
@@ -331,6 +427,50 @@ uint8_t ES8311::getMicrophoneGain() {
     return (reg16 & 0x07);
 }
 
+// Switch between playback and recording modes
+bool ES8311::setMode(bool is_playback) {
+    bool ok = true;
+    
+    if (is_playback) {
+        // 播放模式：44.1kHz
+        log_d("Setting ES8311 to playback mode (44.1kHz)");
+        
+        // 禁用ADC
+        ok &= writeRegister(0x14, 0x00);  // 禁用输入
+        ok &= writeRegister(0x15, 0x00);  // ADC off
+        ok &= writeRegister(0x16, 0x00);  // MIC增益最小
+        ok &= writeRegister(0x17, 0x00);  // ADC音量最小
+        
+        // 启用DAC
+        ok &= writeRegister(0x12, 0x04);  // DAC on
+        ok &= writeRegister(0x13, 0x30);  // Line Out
+        ok &= writeRegister(0x31, 0x00);  // Unmute
+        
+        // 设置播放采样率（44.1kHz）
+        ok &= setSampleRate(44100);
+        
+    } else {
+        // 录音模式：16kHz
+        log_d("Setting ES8311 to recording mode (16kHz)");
+        
+        // 禁用DAC
+        ok &= writeRegister(0x12, 0x00);  // DAC off
+        ok &= writeRegister(0x13, 0x00);  // 禁用输出
+        ok &= writeRegister(0x31, 0x80);  // Mute
+        
+        // 启用ADC
+        ok &= writeRegister(0x14, 0x1A);  // 启用模拟MIC
+        ok &= writeRegister(0x15, 0x40);  // ADC on
+        ok &= writeRegister(0x16, 0x03);  // MIC增益=3（中等）
+        ok &= writeRegister(0x17, 0xC8);  // ADC音量
+        
+        // 设置录音采样率（16kHz）
+        ok &= setSampleRate(16000);
+    }
+    
+    return ok;
+}
+
 bool ES8311::isConnected() {
     _wire->beginTransmission(_address);
     return _wire->endTransmission() == 0;
@@ -338,40 +478,6 @@ bool ES8311::isConnected() {
 
 void ES8311::setAddress(uint8_t address) {
     _address = address;
-}
-
-void ES8311::readAllRegisters() {
-    Serial.println("ES8311 Register Dump:");
-    Serial.println("=====================");
-    
-    for (uint8_t reg = 0; reg <= 0x4A; reg++) {
-        uint8_t value = readRegister(reg);
-        Serial.printf("0x%02X: 0x%02X", reg, value);
-        
-        // Add descriptions for important registers
-        switch (reg) {
-            case 0x00: Serial.print(" (Control 1)"); break;
-            case 0x01: Serial.print(" (Control 2)"); break;
-            case 0x06: Serial.print(" (BCLK Control)"); break;
-            case 0x14: Serial.print(" (ADC Control)"); break;
-            case 0x16: Serial.print(" (MIC Gain)"); break;
-            case 0x32: Serial.print(" (Volume)"); break;
-        }
-        
-        Serial.println();
-    }
-    Serial.println("=====================");
-}
-
-// Private methods
-
-int ES8311::getCoeffIndex(uint32_t mclk, uint32_t rate) {
-    for (size_t i = 0; i < sizeof(coeff_div) / sizeof(coeff_div[0]); i++) {
-        if (coeff_div[i].rate == rate && coeff_div[i].mclk == mclk) {
-            return i;
-        }
-    }
-    return -1;
 }
 
 bool ES8311::writeRegister(uint8_t reg, uint8_t val) {
@@ -396,3 +502,41 @@ uint8_t ES8311::readRegister(uint8_t reg) {
     _wire->endTransmission();
     return value;
 }
+
+void ES8311::dumpAllRegisters() {
+    Serial.println("ES8311 Register Dump:");
+    Serial.println("=====================");
+    
+    for (uint8_t reg = 0; reg <= 0x4A; reg++) {
+        uint8_t value = readRegister(reg);
+        Serial.printf("0x%02X: 0x%02X", reg, value);
+        
+        // Add descriptions for important registers
+        switch (reg) {
+            case 0x00: Serial.print(" (Control 1)"); break;
+            case 0x01: Serial.print(" (Control 2)"); break;
+            case 0x06: Serial.print(" (BCLK Control)"); break;
+            case 0x14: Serial.print(" (ADC Control)"); break;
+            case 0x16: Serial.print(" (MIC Gain)"); break;
+            case 0x32: Serial.print(" (Volume)"); break;
+        }
+        
+        Serial.println();
+    }
+    Serial.println("=====================");
+}
+
+// Private methods
+int ES8311::getCoeffIndex(uint32_t mclk, uint32_t rate) {
+    for (size_t i = 0; i < sizeof(coeff_div) / sizeof(coeff_div[0]); i++) {
+        if (coeff_div[i].rate == rate && coeff_div[i].mclk == mclk) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+
+
+
+
